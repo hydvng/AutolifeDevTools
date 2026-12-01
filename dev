@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Run an interactive shell or a command in a disposable AutoLife development container."""
+import argparse
+import csv
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+ROOT = "/home/ubuntu/autolife-v3"
+CAPSULE = "/home/ubuntu/miniconda3/envs/capsule_env_v3"
+FLOW_ASSETS = f"{ROOT}/components/flow/assets"
+ENV_KEYS = {
+    "ROS_DOMAIN_ID", "RMW_IMPLEMENTATION", "CYCLONEDDS_URI", "ROBOT_ID",
+    "AUTOLIFE_CONFIG_DIR", "AUTOLIFE_CONFIG_FILE", "AUTOLIFE_ROBOT_MODEL",
+    "AUTOLIFE_ROBOT_VERSION", "AUTOLIFE_INTERFACE_TYPE", "AUTOLIFE_ROOT",
+}
+
+
+def inspect(kind, name):
+    result = subprocess.run(["docker", kind, "inspect", name], text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"Cannot inspect {kind} {name}")
+    return json.loads(result.stdout)[0]
+
+
+def ros_settings():
+    ref = os.getenv("ROBOT_DEV_SDK_IMAGE")
+    if not ref:
+        release = (Path.home() / "autolife-containers/release").read_text().strip()
+        manifest = Path("/var/lib/autolife-containers/releases") / release / "images.json"
+        ref = json.loads(manifest.read_text())["sdk"]
+    config = Path(os.getenv("ROBOT_DEV_CONFIG_DIR", str(Path.home() / "autolife_config_v3"))).resolve()
+    env = {}
+    for line in (config / "robot.env").read_text().splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in ENV_KEYS:
+            env[key] = value
+    # A staged config can live elsewhere on the host. Software in the image
+    # must see the original absolute paths used by config-paths.json.
+    dest = str(Path(env.get("AUTOLIFE_CONFIG_FILE", config / "config-paths.json")).parent)
+    env["AUTOLIFE_CONFIG_DIR"] = dest
+    env.setdefault("CYCLONEDDS_URI", f"file://{dest}/cyclonedds.xml")
+    return inspect("image", ref)["Id"], env, {dest: str(config)}
+
+
+def component_settings(name):
+    info = inspect("container", f"autolife-v3-{name}")
+    env = dict(item.split("=", 1) for item in info["Config"]["Env"])
+    binds = {m["Destination"]: m["Source"] for m in info["Mounts"] if m["Type"] == "bind"}
+    return info["Image"], env, binds
+
+
+def bind(src, dest, writable=False):
+    src = Path(src)
+    if not src.exists():
+        raise ValueError(f"Missing host path: {src}")
+    fields = ["type=bind", f"src={src}", f"dst={dest}"]
+    if not writable:
+        fields.append("readonly")
+    spec = io.StringIO()
+    csv.writer(spec).writerow(fields)
+    return ["--mount", spec.getvalue().rstrip("\r\n")]
+
+
+def command(args):
+    ai = args.mode in ("ai", "ai-flow")
+    flow = args.mode in ("flow", "ai-flow")
+    if args.mode == "ros":
+        image, env, mounts = ros_settings()
+    else:
+        image, env, mounts = component_settings("ai" if ai else "flow")
+
+    workspace = Path(os.getenv("ROBOT_DEV_WORKSPACE", Path(__file__).absolute().parent / "work")).expanduser().resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parent
+    cmd = ["docker", "run", "--rm", "-i", "--init", "--read-only", "--network", "host",
+           "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:exec,mode=1777",
+           "--workdir", "/work", "--entrypoint", "/bin/bash"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        cmd.append("-t")
+    cmd += bind(workspace, "/work", writable=True)
+    cmd += bind(root / "env.bash", "/robot-dev/env.bash")
+    cmd += bind(root / "interactive.bash", "/robot-dev/interactive.bash")
+
+    config = env["AUTOLIFE_CONFIG_DIR"]
+    children = ["cyclonedds.xml", "config-paths.json", "sdk"]
+    if ai:
+        children += ["ai", "ai-sdk"]
+    if flow:
+        children.append("flow")
+    for child in children:
+        cmd += bind(Path(mounts[config]) / child, f"{config}/{child}")
+
+    exports = {key: env[key] for key in sorted(ENV_KEYS & env.keys())}
+    if ai:
+        providers = env.get("AUTOLIFE_AI_PROVIDER_PATH", "")
+        if not providers:
+            raise ValueError("The AI deployment has no configured providers")
+        paths = [CAPSULE, "/opt/autolife/assets", *providers.split(":")]
+        lock = f"{CAPSULE}/autolife-build-record/asset-versions.json"
+        if lock in mounts:
+            paths.append(lock)
+        if flow:
+            paths.append(FLOW_ASSETS)
+        for dest in paths:
+            if dest not in mounts:
+                raise ValueError(f"The deployed AI container is missing a bind mount for {dest}")
+            cmd += bind(mounts[dest], dest)
+        for camera in sorted(Path("/dev/shm").glob("alshm_camera_*")):
+            if camera.is_file():
+                cmd += bind(camera, camera)
+        cmd += ["--device", "nvidia.com/gpu=all"]
+        exports.update(AUTOLIFE_ENABLE_GPU="true", AUTOLIFE_AI_PROVIDER_PATH=providers)
+
+    if args.mode == "ai-flow":
+        flow_id = inspect("container", "autolife-v3-flow")["Image"]
+        # Docker 29.1 can exceed NAME_MAX with a long registry reference.
+        flow_ref = flow_id.split(":")[-1][:12]
+        for target, subpath in {
+            "/extras/autolife_robot_flow": "home/ubuntu/miniconda3/envs/robot_env_v3/lib/python3.12/site-packages/autolife_robot_flow",
+            "/flow-scripts": "home/ubuntu/autolife-v3/components/flow/scripts",
+        }.items():
+            cmd += ["--mount", f"type=image,src={flow_ref},dst={target},image-subpath={subpath}"]
+
+    exports.update(HOME="/work/.home", ROS_LOG_DIR="/work/.home/ros-log",
+                   DEV_MODE=args.mode, DEV_IMAGE=image.split(":")[-1],
+                   DEV_BASE_PYTHON=str(int(args.base_python)))
+    for key, value in exports.items():
+        cmd += ["-e", f"{key}={value}"]
+    cmd.append(image)
+    if args.command:
+        cmd += ["-c", 'source /robot-dev/env.bash && exec "$@"', "dev", *args.command]
+    else:
+        cmd += ["--noprofile", "--rcfile", "/robot-dev/env.bash", "-i"]
+    return cmd
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--print-command", action="store_true", help="print the resolved docker run command")
+    parser.add_argument("--base-python", action="store_true", help="use the base interpreter without a developer venv")
+    parser.add_argument("mode", nargs="?", default="ros", choices=("ros", "flow", "ai", "ai-flow"))
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND")
+    args = parser.parse_args()
+    try:
+        cmd = command(args)
+        if args.print_command:
+            print(shlex.join(cmd))
+        else:
+            os.execvp(cmd[0], cmd)
+    except (OSError, ValueError, KeyError) as exc:
+        parser.exit(1, f"dev {args.mode}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
